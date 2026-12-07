@@ -482,11 +482,12 @@ def portal_folder(label, start=None, timeout=180):
                 if path == handle:
                     loop.quit()
 
-        def stop():
+        # Older PyGObject passes a user-data argument even when none was supplied.
+        def stop(*_args):
             loop.quit()
             return GLib.SOURCE_REMOVE
 
-        def cancel():
+        def cancel(*_args):
             nonlocal interrupted
             interrupted = True
             return stop()
@@ -503,9 +504,11 @@ def portal_folder(label, start=None, timeout=180):
         timer.set_callback(stop)
         timer.attach(context)
         try:
+            import gi
+            gi.require_version('GLibUnix', '2.0')
             from gi.repository import GLibUnix
             interrupt = GLibUnix.signal_source_new(signal.SIGINT)
-        except ImportError:
+        except (ImportError, ValueError):
             interrupt = GLib.unix_signal_source_new(signal.SIGINT)
         interrupt.set_callback(cancel)
         interrupt.attach(context)
