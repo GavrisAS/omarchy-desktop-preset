@@ -288,7 +288,8 @@ class NautilusTests(unittest.TestCase):
         for results, expected in ((['Choose local folder', '/tmp/example'], '/tmp/example'),
                                   (['Enter URI or path', 'sftp://server.example/folder'], 'sftp://server.example/folder'),
                                   ([None], None)):
-            with patch.object(picker, 'dialog', side_effect=results) as dialog, \
+            with patch.object(v2, 'portal_folder', side_effect=v2.PortalError('simulated unavailable portal')), \
+                    patch.object(picker, 'dialog', side_effect=results) as dialog, \
                     patch.object(v2.shutil, 'which', return_value='/example'):
                 self.assertEqual(picker.choose(c, 'w1', []), expected)
             self.assertNotIn('shell', dialog.call_args.kwargs)
@@ -296,11 +297,12 @@ class NautilusTests(unittest.TestCase):
     def test_omarchy_input_backend_and_dialog_timeout(self):
         c = self.create()
         with patch.dict(os.environ, WAYLAND_DISPLAY='example'), \
-                patch.object(v2.shutil, 'which', side_effect=lambda n: '/example' if n == 'omarchy-menu-input' else None):
+                patch.object(v2.shutil, 'which', side_effect=lambda n: '/example' if n == 'omarchy' else None):
             picker = v2.LocationPicker(self.h, True)
-            with patch.object(picker, 'dialog', return_value='sftp://server.example/share') as dialog:
+            with patch.object(v2, 'portal_folder', side_effect=v2.PortalError('simulated unavailable portal')), \
+                    patch.object(picker, 'dialog', return_value='sftp://server.example/share') as dialog:
                 self.assertEqual(picker.choose(c, 'w1', []), 'sftp://server.example/share')
-            self.assertEqual(dialog.call_args.args[0][0], 'omarchy-menu-input')
+            self.assertEqual(dialog.call_args.args[0][:3], ['omarchy', 'menu', 'input'])
         with patch.object(v2.subprocess, 'run', side_effect=subprocess.TimeoutExpired('dialog', 300)):
             self.assertIsNone(picker.dialog(['example']))
 

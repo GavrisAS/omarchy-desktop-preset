@@ -33,7 +33,7 @@ USAGE
 done
 
 info "removing scripts from $BIN_DIR"
-for f in desktop_preset desktop-preset-layout desktop-preset-v2 desktop-preset-autostart \
+for f in desktop_preset desktop-preset-layout desktop-preset-v2 desktop-preset-folio-panes desktop-preset-autostart \
          desktop-preset-menu-load desktop-preset-menu-save desktop-preset-menu-clear \
          desktop-preset-menu-autostart-enable desktop-preset-menu-autostart-disable desktop-preset-menu-autostart-list; do
   if [[ -e "$BIN_DIR/$f" ]]; then

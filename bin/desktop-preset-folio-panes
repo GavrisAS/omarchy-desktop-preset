@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Verify and restore both panes of a freshly launched Folio window via AT-SPI."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+from urllib.parse import unquote_to_bytes, urlsplit
+
+
+class PaneError(Exception):
+    pass
+
+
+def query(*args):
+    out = subprocess.check_output(['hyprctl', *args, '-j'], text=True, timeout=.5)
+    return json.loads(out)
+
+
+def start_time(pid):
+    return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19]
+
+
+def local_folder(uri):
+    parsed = urlsplit(uri)
+    if (parsed.scheme != 'file' or parsed.netloc not in ('', 'localhost') or not parsed.path.startswith('/')
+            or parsed.query or parsed.fragment or re.search(r'%(?![0-9a-fA-F]{2})', parsed.path)):
+        raise PaneError('Folio pane restore requires local file URIs')
+    raw = unquote_to_bytes(parsed.path)
+    if b'\0' in raw:
+        raise PaneError('Folio pane restore requires local file URIs')
+    path = Path(os.fsdecode(raw))
+    runtime = os.environ.get('XDG_RUNTIME_DIR')
+    if runtime and path.is_relative_to(Path(runtime) / 'gvfs'):
+        raise PaneError('Folio pane restore cannot navigate to GVfs')
+    return path
+
+
+def same_folder(text, uri):
+    wanted = local_folder(uri)
+    if not text.startswith(('/', '~/')):
+        return False
+    actual = Path(text).expanduser()
+    return actual == wanted or (actual.is_dir() and wanted.is_dir() and actual.samefile(wanted))
+
+
+class Panes:
+    def __init__(self, address, pid, start, stable_id, workspace):
+        if not re.fullmatch(r'0x[0-9a-fA-F]+', address):
+            raise PaneError('invalid Folio address')
+        self.address, self.pid, self.start, self.stable_id, self.workspace = address, pid, start, stable_id, workspace
+        import gi
+        gi.require_version('Atspi', '2.0')
+        from gi.repository import Atspi
+        self.a = Atspi
+        self.a.set_timeout(150, 300)
+
+    def verify_focus(self):
+        c = query('activewindow')
+        if (c.get('address') != self.address or c.get('pid') != self.pid
+                or c.get('class') != 'folio' or c.get('initialClass') != 'folio'
+                or c.get('stableId') != self.stable_id or c.get('workspace', {}).get('id') != self.workspace
+                or start_time(self.pid) != self.start):
+            raise PaneError('new Folio window lost focus or changed identity')
+
+    def press(self, mods, key):
+        self.verify_focus()
+        # The address is validated and the keys are Folio's documented actions.
+        result = subprocess.check_output(['hyprctl', 'dispatch',
+            f'hl.dsp.send_shortcut({{ mods = "{mods}", key = "{key}", window = "address:{self.address}" }})'],
+            text=True, timeout=.5)
+        if result.strip() != 'ok':
+            raise PaneError('Hyprland could not deliver a Folio shortcut')
+        self.verify_focus()
+
+    def frame(self):
+        self.verify_focus()
+        desktop = self.a.get_desktop(0)
+        for i in range(desktop.get_child_count()):
+            app = desktop.get_child_at_index(i)
+            if app is None or app.get_process_id() != self.pid:
+                continue
+            app.clear_cache()
+            if app.get_child_count() != 1:
+                return None
+            frame = app.get_child_at_index(0)
+            if frame is not None:
+                frame.clear_cache()
+                if frame.get_role() == self.a.Role.FRAME and self.has(frame, 'ACTIVE'):
+                    return frame
+        return None
+
+    def has(self, item, state):
+        return item.get_state_set().contains(getattr(self.a.StateType, state))
+
+    def rect(self, item):
+        return self.a.Component.get_extents(item, self.a.CoordType.WINDOW)
+
+    def controls(self):
+        """Read the explicit pane-close controls and the focused path editor."""
+        frame = self.frame()
+        if frame is None:
+            return None
+        pending, close_buttons, editors = [frame], [], []
+        for _ in range(500):
+            if not pending:
+                break
+            item = pending.pop()
+            if item is None:
+                continue
+            if item.get_role() == self.a.Role.PUSH_BUTTON and item.get_name() == 'Close this pane':
+                close_buttons.append(item)
+            if self.has(item, 'SHOWING') and self.has(item, 'FOCUSED') and self.has(item, 'EDITABLE'):
+                editors.append(item)
+            count = item.get_child_count()
+            if count > 500:
+                break
+            pending.extend(item.get_child_at_index(i) for i in range(count))
+        if pending or len(editors) > 1:
+            raise PaneError('Folio accessibility tree could not be verified')
+        showing = [self.rect(item) for item in close_buttons if self.has(item, 'SHOWING')]
+        mode = None
+        if len(close_buttons) == 1 and not showing:
+            mode = 'single'
+        elif len(close_buttons) == 2 and len(showing) == 1 and showing[0].x > self.rect(frame).width / 2:
+            mode = 'dual'
+        return mode, editors[0] if editors else None, showing[0] if showing else None
+
+    def wait(self, predicate, failure):
+        limit = time.monotonic() + 1.25
+        while time.monotonic() < limit:
+            state = self.controls()
+            if state is not None and predicate(*state):
+                return state
+            time.sleep(.07)
+        raise PaneError(failure)
+
+    def text(self, editor):
+        return self.a.Text.get_text(editor, 0, -1)
+
+    def close_editor(self, mode, editor, shown):
+        state = self.controls()
+        if state is None or state[0] != mode or state[1] is None or state[1].path != editor.path or self.text(state[1]) != shown:
+            raise PaneError('Folio path field changed while checking the folder')
+        self.press('', 'Escape')
+        self.wait(lambda m, item, _: m == mode and item is None, 'Folio path field did not close')
+
+    def edit_right(self, y):
+        self.press('CTRL', 'L')
+        _, editor, close = self.wait(
+            lambda mode, item, close: mode == 'dual' and item is not None,
+            'Folio did not expose a focused dual-pane path field')
+        location = self.rect(editor)
+        if not (location.y == y and location.x < close.x and location.x > close.x / 2):
+            raise PaneError('the focused Folio path field is not on the right')
+        return editor
+
+    def restore(self, left, right):
+        self.wait(lambda mode, editor, _: mode == 'single' and editor is None,
+                  'Folio single-pane state or English accessibility controls unavailable')
+        self.press('CTRL', 'L')
+        _, first, _ = self.wait(lambda mode, editor, _: mode == 'single' and editor is not None,
+                               'Folio did not expose its left path field')
+        shown = self.text(first)
+        y = self.rect(first).y
+        self.close_editor('single', first, shown)
+        if not same_folder(shown, left):
+            raise PaneError('left launch folder could not be verified')
+        self.press('CTRL+ALT', 'N')
+        self.wait(lambda mode, editor, _: mode == 'dual' and editor is None, 'Folio split did not open')
+        editor = self.edit_right(y)
+        if not same_folder(self.text(editor), left):
+            raise PaneError('Folio right pane did not start in the verified left folder')
+        self.verify_focus()
+        if not self.a.EditableText.set_text_contents(editor, right):
+            raise PaneError('Folio right path field refused the folder URI')
+        state = self.controls()
+        if state is None or state[1] is None or state[1].path != editor.path or self.text(state[1]) != right:
+            raise PaneError('Folio right path field changed before navigation')
+        self.press('', 'Return')
+        self.wait(lambda mode, editor, _: mode == 'dual' and editor is None,
+                  'Folio did not accept the right folder URI')
+        editor = self.edit_right(y)
+        actual = self.text(editor)
+        self.close_editor('dual', editor, actual)
+        if not same_folder(actual, right):
+            raise PaneError('right folder could not be verified after navigation')
+
+
+def main():
+    if len(sys.argv) != 8:
+        return 2
+    address, pid, start, stable, ws, left, right = sys.argv[1:]
+    try:
+        panes = Panes(address, int(pid), start, json.loads(stable), int(ws))
+    except (ImportError, ValueError):
+        print('optional AT-SPI Python bindings unavailable', file=sys.stderr)
+        return 1
+    try:
+        local_folder(left)
+        local_folder(right)
+        panes.restore(left, right)
+    except PaneError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    except Exception:
+        print('Folio or compositor accessibility state became unavailable', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

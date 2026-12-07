@@ -9,8 +9,11 @@ out=$(desktop_preset autostart run 2>&1)
 rc=$?
 
 if [[ $out == *'Home fallback:'* ]]; then
-  printf 'warning: Desktop preset used Nautilus Home fallback; run desktop_preset validate NAME for details.\n' >&2
+  printf 'warning: Desktop preset used Home fallback; run desktop_preset validate NAME for details.\n' >&2
 fi
+while IFS= read -r line; do
+  if [[ $line == 'warning: '*': partial Folio restore;'* ]]; then printf '%s\n' "$line" >&2; fi
+done <<< "$out"
 if (( rc != 0 )); then
   omarchy notification send "Desktop preset autostart failed" "$(tail -n1 <<< "$out")" -g "" -u critical
 fi

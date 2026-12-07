@@ -22,7 +22,7 @@ command -v omarchy >/dev/null 2>&1 || warn "the 'omarchy' CLI wasn't found — t
 
 if command -v omarchy >/dev/null 2>&1; then
   ov=$(omarchy version 2>/dev/null || echo "unknown")
-  info "Omarchy $ov detected (built and tested against 4.0.0)"
+  info "Omarchy $ov detected"
 fi
 if command -v hyprctl >/dev/null 2>&1; then
   hv=$(hyprctl version 2>/dev/null | head -1 || echo "unknown")
@@ -31,7 +31,7 @@ fi
 
 info "installing scripts to $BIN_DIR"
 mkdir -p "$BIN_DIR"
-for f in desktop_preset desktop-preset-layout desktop-preset-v2 desktop-preset-autostart \
+for f in desktop_preset desktop-preset-layout desktop-preset-v2 desktop-preset-folio-panes desktop-preset-autostart \
          desktop-preset-menu-load desktop-preset-menu-save desktop-preset-menu-clear \
          desktop-preset-menu-autostart-enable desktop-preset-menu-autostart-disable desktop-preset-menu-autostart-list; do
   cp "$SRC_DIR/bin/$f" "$BIN_DIR/$f"

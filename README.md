@@ -13,9 +13,16 @@ desktop_preset autostart set work -w 3
 
 New snapshots use **version 2**: separate IDs for every window, including identical
 classes and titles; a split tree with a ratio at each node; per-window floating
-geometry, launch targets and optional Nautilus locations. See the [v2 format reference](docs/preset-v2.md) for an editable example.
+geometry, launch targets and optional file-manager locations. See the [v2 format reference](docs/preset-v2.md) for an editable example.
 Existing text presets still load through the legacy reader, including the cross-workspace fix in
 [PR #1](https://github.com/laleshii/omarchy-desktop-preset/pull/1).
+
+**Folio on Omarchy 4.6+.** Save accepts a folder for a single window or independent
+left and right folders for a dual-pane window. Ordinary Folio windows on the
+tested desktop do not expose enough state for automatic folder capture, so choose
+unknown folders in the system dialog or provide them on the CLI. Verified
+dual-pane restore requires accessible Folio controls and focus on the new
+window. See [Folio folders and panes](docs/folio.md).
 
 **Nautilus capture is conservative.** Save prefers explicit locations, proven
 D-Bus capture, then a separate interactive choice for each unresolved window.
@@ -27,13 +34,17 @@ cwd. See [Nautilus locations](#nautilus-locations).
 ## Install and update
 
 Requirements: Omarchy 4+, Hyprland 0.56+ with Lua dispatches, Bash, jq, Python 3.
-Optional **PyGObject** (`python-gobject` on Arch) enables typed Nautilus D-Bus
+Optional **PyGObject** (`python-gobject` on Arch) enables the public XDG folder
+portal and typed Nautilus D-Bus
 correlation, displayed-location verification and bounded remote availability checks.
 It also enables XDG desktop-entry capture and is required to load instances with
 a saved desktop file ID.
-Optional zenity/yad provide folder dialogs; the existing Omarchy input menu or a
-TTY supplies a path/URI prompt. No GUI packages are required or installed. No Python packages are installed
-by this project. Tested on Omarchy 4.5.0-3, Hyprland 0.56.2 and Nautilus 51.1.
+Dual-pane Folio restore also uses the AT-SPI introspection bindings (`at-spi2-core`
+on Arch, `gir1.2-atspi-2.0` on Debian/Ubuntu). Zenity and Yad are optional
+fallbacks. The Omarchy input menu or a TTY can accept an explicit path/URI.
+The installer copies the project scripts without installing packages. Folio was
+tested on Omarchy 4.6.0, Hyprland 0.57.2 and Folio 0.8.4. Earlier Nautilus
+verification used Omarchy 4.5.0, Hyprland 0.56.2 and Nautilus 51.1.
 
 Run the installer **from your chosen checkout**:
 
@@ -72,7 +83,7 @@ desktop_preset inspect [-w 3]              # live addresses and verified known U
 desktop_preset save work [-w 3]
 desktop_preset save work --force --interactive # backup, then per-window recapture
 desktop_preset save work --non-interactive  # never prompt; unknown URI stays null
-desktop_preset validate work               # desktop entries and Nautilus locations
+desktop_preset validate work               # desktop entries and file-manager locations
 desktop_preset load work [-w 3]
 desktop_preset load work --dry-run
 desktop_preset clear [-w 3]                # asks before closing windows
@@ -124,6 +135,16 @@ single-instance application only focuses an existing window, or an
 unrelated process of the same class opens a window, the launch stays unresolved
 and the pending journal prevents duplicate retries.
 
+## Native folder selection
+
+Interactive save requests one folder at a time through the public XDG
+FileChooser portal (version 3 or later). Omarchy can route the requests to
+`folio-chooser`; the project uses the desktop's configured backend. Cancel
+leaves the selected target unknown. If the portal fails, the picker can fall
+back to an optional Zenity/Yad dialog, the Omarchy input menu, or a terminal
+prompt. Use `--non-interactive` to skip all prompts. The login hook has no
+picker. See the [FileChooser portal reference](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html).
+
 ## Nautilus locations
 
 Saving follows this order for **each window independently**:
@@ -131,16 +152,16 @@ Saving follows this order for **each window independently**:
 1. `--location ADDRESS URI`, or a fingerprint-checked explicit session assignment.
 2. Proven `OpenWindowsWithLocations` capture: an existing exact runtime binding,
    or a stable complete singleton inventory with matching D-Bus owner/PID.
-3. An interactive folder/URI choice, with the exact window focused and its ID,
-   workspace and address displayed. Multiple tabs require a choice; no first-tab
-   assumption is made. Known tab candidates are offered only for a proven binding.
+3. An interactive folder/URI choice identified by window ID, workspace and
+   address. Multiple tabs require a choice. The text fallback offers tab
+   candidates only for a proven binding.
 4. Cancel, no TTY, or `--non-interactive`: save `null` and warn. Load uses Home.
 
 The Save menu explicitly enables interaction. Terminal saves prompt when stdin
 is a TTY; `--interactive` also allows an available graphical dialog without one.
 Without a display and TTY, even `--interactive` keeps unknown locations as null.
-Zenity/yad offer a local folder picker or text URI entry. Omarchy's existing
-input menu accepts either a path or remote URI. No dialog is used by load or login.
+Use `--location` for an explicit remote URI when the portal offers local
+folders. The fallback text inputs also accept a path or URI.
 
 ```sh
 desktop_preset save files -w 3 --interactive
@@ -271,7 +292,7 @@ a shared application process may not identify per-window launch arguments.
 Terminal shell sessions, jobs, command history, open files, and browser tabs are
 not restored. Review unusual application argv before relying on a cold login.
 
-## Legacy files and explicit migration
+## Legacy files and explicit recapture
 
 Legacy pattern/command rows and `@anchor`, `@split`, `@size`, `@float`,
 `@close-terminal` remain readable. Their shell launch commands remain trusted
@@ -281,7 +302,7 @@ a shell. The previous workspace-local reuse/new-address fix remains intact.
 Old duplicate-pattern files cannot recover window identities, folders or split
 ratios that were never recorded. They produce an ambiguity warning; their legacy
 behavior is retained, without an invented tree. Load/edit is never an implicit
-migration. Arrange the actual windows, specify any missing Nautilus locations,
+migration. Arrange the actual windows, specify any missing file-manager locations,
 then explicitly `save NAME --force`. A timestamped `.preset.bak.*` retains the
 old file. Preset names, menu selection and `autostart.conf` assignments stay the
 same. Autostart only reads presets and skips occupied workspaces.

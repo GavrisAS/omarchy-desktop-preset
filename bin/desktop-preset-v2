@@ -12,13 +12,14 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import warnings
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, unquote_to_bytes, urlsplit
 from uuid import uuid4
 
 
@@ -32,6 +33,12 @@ def module_at(name, path):
 
 layout = module_at('desktop_preset_layout', Path(__file__).with_name('desktop-preset-layout'))
 NAUTILUS = 'org.gnome.Nautilus'
+FOLIO = 'folio'
+FOLIO_HELPERS = {'folio-chooser', 'folio-preview'}
+PORTAL = 'org.freedesktop.portal.Desktop'
+PORTAL_PATH = '/org/freedesktop/portal/desktop'
+FILE_CHOOSER = 'org.freedesktop.portal.FileChooser'
+REQUEST = 'org.freedesktop.portal.Request'
 
 
 class PresetError(Exception):
@@ -151,7 +158,7 @@ def notify_fallback(count):
     if not count:
         return
     title = 'Desktop preset locations'
-    message = f'{count} Nautilus instance(s) use Home; see desktop_preset validate NAME.'
+    message = f'{count} folder target(s) default to Home; see desktop_preset validate NAME.'
     if shutil.which('notify-send'):
         argv = ['notify-send', title, message]
     elif shutil.which('omarchy'):
@@ -199,9 +206,11 @@ def validate(data):
             raise PresetError(f'{ident}: cwd must be absolute or null')
         if 'desktop_id' in w and (w['class'] == NAUTILUS or not valid_desktop_id(w['desktop_id'])):
             raise PresetError(f'{ident}: invalid desktop_id')
-        # A broken historical Nautilus URI is a recoverable load condition.
-        if w.get('uri') is not None and w['class'] != NAUTILUS:
+        # A broken file-manager URI is a recoverable load condition.
+        if w.get('uri') is not None and w['class'] not in (NAUTILUS, FOLIO):
             normalize_uri(w['uri'])
+        if 'folio' in w:
+            Folio.validate(w)
         if not w['floating']:
             tiled.add(ident)
     leaves = []
@@ -257,7 +266,7 @@ class Hypr:
 
     def context(self, ws):
         spaces = self.query('workspaces')
-        space = next((s for s in spaces if s['id'] == ws), None)
+        space = next((s for s in spaces if s.get('id') == ws), None)
         if space and space.get('tiledLayout') != 'dwindle':
             raise PresetError('v2 requires a Dwindle workspace')
         monitors = self.query('monitors')
@@ -420,12 +429,134 @@ def capture_locations(hypr, runtime, nautilus):
     return bindings, second
 
 
+class PortalError(PresetError):
+    pass
+
+
+def portal_folder(label, start=None, timeout=180):
+    """Wait for the directed Response on the same connection that opens the request."""
+    try:
+        from gi.repository import Gio, GLib
+    except ImportError as exc:
+        raise PortalError('the folder portal needs optional PyGObject (python-gobject)') from exc
+
+    bus = context = handle = subscription = timer = interrupt = None
+    complete = False
+    variant = GLib.Variant
+    try:
+        # A separate connection also releases any outstanding request if this process exits.
+        bus = Gio.DBusConnection.new_for_address_sync(
+            Gio.dbus_address_get_for_bus_sync(Gio.BusType.SESSION, None),
+            Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+            None, None)
+
+        def call(path, interface, method, args, reply, limit=3000):
+            return bus.call_sync(PORTAL, path, interface, method, args, GLib.VariantType.new(reply),
+                                 Gio.DBusCallFlags.NONE, limit, None).unpack()
+
+        version, = call(PORTAL_PATH, 'org.freedesktop.DBus.Properties', 'Get',
+                        variant('(ss)', (FILE_CHOOSER, 'version')), '(v)')
+        if type(version) is not int or version < 3:
+            raise PortalError('the system folder portal requires FileChooser version 3 or newer')
+        token = 'desktop_preset_' + uuid4().hex
+        sender = bus.get_unique_name()[1:].replace('.', '_')
+        handle = f'{PORTAL_PATH}/request/{sender}/{token}'
+        options = {
+            'handle_token': variant('s', token),
+            'directory': variant('b', True),
+            'multiple': variant('b', False),
+            'accept_label': variant('s', 'Select folder'),
+        }
+        if start is not None:
+            options['current_folder'] = variant('ay', os.fsencode(start) + b'\0')
+
+        context = GLib.MainContext.new()
+        context.push_thread_default()
+        loop = GLib.MainLoop.new(context, False)
+        responses = {}
+        interrupted = False
+
+        def receive(_bus, _sender, path, _interface, _member, parameters):
+            if parameters.get_type_string() == '(ua{sv})':
+                responses[path] = parameters.unpack()
+                if path == handle:
+                    loop.quit()
+
+        def stop():
+            loop.quit()
+            return GLib.SOURCE_REMOVE
+
+        def cancel():
+            nonlocal interrupted
+            interrupted = True
+            return stop()
+
+        # Signals are directed to this caller. Subscribe before OpenFile, also
+        # covering a backend that returns a different handle and answers immediately.
+        subscription = bus.signal_subscribe(PORTAL, REQUEST, 'Response', None, None,
+                                            Gio.DBusSignalFlags.NONE, receive)
+        handle, = call(PORTAL_PATH, FILE_CHOOSER, 'OpenFile',
+                       variant('(ssa{sv})', ('', label, options)), '(o)')
+        if not handle.startswith(PORTAL_PATH + '/request/'):
+            raise PortalError('the folder portal returned an invalid request handle')
+        timer = GLib.timeout_source_new(max(1, round(timeout * 1000)))
+        timer.set_callback(stop)
+        timer.attach(context)
+        try:
+            from gi.repository import GLibUnix
+            interrupt = GLibUnix.signal_source_new(signal.SIGINT)
+        except ImportError:
+            interrupt = GLib.unix_signal_source_new(signal.SIGINT)
+        interrupt.set_callback(cancel)
+        interrupt.attach(context)
+        loop.run()
+        if interrupted:
+            raise KeyboardInterrupt
+        if handle not in responses:
+            raise PortalError('the folder portal timed out')
+        complete = True
+        status, results = responses[handle]
+        if status == 1:
+            return None
+        if status != 0:
+            raise PortalError(f'the folder portal ended the request (response {status})')
+        uris = results.get('uris')
+        if not isinstance(uris, list) or len(uris) != 1 or not isinstance(uris[0], str):
+            raise PortalError('the folder portal returned no single folder URI')
+        try:
+            uri = normalize_uri(uris[0])
+            if urlsplit(uri).scheme != 'file':
+                raise PresetError('non-file URI')
+        except PresetError as exc:
+            raise PortalError('the folder portal returned an invalid local folder URI') from exc
+        return uri
+    except GLib.Error as exc:
+        remote = Gio.DBusError.get_remote_error(exc)
+        detail = f' ({remote})' if remote else ''
+        raise PortalError('the system folder portal is unavailable' + detail) from exc
+    finally:
+        for source in (timer, interrupt):
+            if source is not None:
+                source.destroy()
+        if subscription is not None:
+            bus.signal_unsubscribe(subscription)
+        if context is not None:
+            context.pop_thread_default()
+        if handle and not complete:
+            with contextlib.suppress(GLib.Error):
+                call(handle, REQUEST, 'Close', None, '()', limit=700)
+        if bus is not None:
+            with contextlib.suppress(GLib.Error):
+                bus.close_sync(None)
+
+
 class LocationPicker:
     """Explicit save-only UI adapter. Neither load nor login calls this class."""
     def __init__(self, hypr, interactive=None):
         self.hypr = hypr
         self.enabled = sys.stdin.isatty() if interactive is None else interactive
         self.display = bool(os.environ.get('WAYLAND_DISPLAY') or os.environ.get('DISPLAY'))
+        self.focused = None
 
     def dialog(self, argv):
         try:
@@ -435,19 +566,45 @@ class LocationPicker:
         except (OSError, subprocess.TimeoutExpired):
             return None
 
-    def choose(self, c, ident, choices):
+    def choose_mode(self, ident):
         if not self.enabled:
             return None
-        gui = next((x for x in ('zenity', 'yad', 'omarchy-menu-input')
+        prompt = f'Folio {ident} pane layout'
+        if self.display and shutil.which('omarchy'):
+            value = self.dialog(['omarchy', 'menu', 'select', prompt, 'Single', 'Dual', 'Unknown'])
+        elif sys.stdin.isatty():
+            try:
+                value = input(prompt + ' [single/dual/Enter for unknown]: ').strip()
+            except EOFError:
+                return None
+        else:
+            return None
+        return value.lower() if value and value.lower() in ('single', 'dual') else None
+
+    def choose(self, c, ident, choices, pane=None):
+        if not self.enabled or (not self.display and not sys.stdin.isatty()):
+            return None
+        folio = c.get('class') == FOLIO
+        label = f'{"Folio" if folio else "Nautilus"} {ident}'
+        if pane:
+            label += f' {pane} pane'
+        label += f', workspace {c["workspace"]["id"]}, {c["address"]}'
+        if self.display:
+            try:
+                return portal_folder(label, Path.home())
+            except PortalError as exc:
+                warn(f'{ident}: {exc}; trying the available folder or text input')
+        gui = next((x for x in ('zenity', 'yad', 'omarchy')
                     if self.display and shutil.which(x)), None)
         if not gui and not sys.stdin.isatty():
             return None
-        # Identify exactly this window without changing its folder or clipboard.
-        self.hypr.focus(c['address'])
-        label = f'Nautilus {ident}, workspace {c["workspace"]["id"]}, {c["address"]}'
+        if not folio:
+            # Preserve the legacy Nautilus text-picker window identification.
+            self.hypr.focus(c['address'])
+            self.focused = c['address']
         prompt = label + ': choose its target folder/URI; cancel keeps unknown (Home on load)'
-        if gui == 'omarchy-menu-input':
-            return self.dialog([gui, prompt]) or None
+        if gui == 'omarchy':
+            return self.dialog([gui, 'menu', 'input', prompt]) or None
         if gui:
             mode = self.dialog([gui, '--list', '--title=' + label, '--text=' + prompt,
                                 '--separator=', '--column=Location', 'Choose local folder', 'Enter URI or path',
@@ -462,7 +619,7 @@ class LocationPicker:
             print(f'  {index}: {uri}', file=sys.stderr)
         try:
             value = input('Absolute path, URI, tab number, or Enter to leave unknown: ').strip()
-        except (EOFError, KeyboardInterrupt):
+        except EOFError:
             return None
         if value.isdigit() and 1 <= int(value) <= len(choices):
             return choices[int(value) - 1]
@@ -472,6 +629,97 @@ class LocationPicker:
 def explicit_location(runtime, c):
     entry = runtime.data.get('explicit', {}).get(c['address'])
     return entry.get('uri') if entry and entry.get('fingerprint') == fingerprint(c) else None
+
+
+class Folio:
+    """Folio 0.8 has a folder launch argument but no per-window state interface."""
+    sides = ('left', 'right')
+
+    @staticmethod
+    def ordinary(c):
+        return c.get('class') == FOLIO and c.get('initialClass', FOLIO) == FOLIO
+
+    @staticmethod
+    def folder(uri):
+        uri = normalize_uri(uri)
+        parsed = urlsplit(uri)
+        if parsed.scheme != 'file':
+            raise PresetError('Folio folder targets must use a local file URI or absolute path')
+        return Path(os.fsdecode(unquote_to_bytes(parsed.path)))
+
+    @classmethod
+    def target(cls, uri):
+        try:
+            if uri is None:
+                raise PresetError('missing URI')
+            path = cls.folder(uri)
+            runtime = os.environ.get('XDG_RUNTIME_DIR')
+            if runtime and path.is_relative_to(Path(runtime) / 'gvfs'):
+                raise PresetError('GVfs targets are unsupported')
+            if not path.is_dir() or not os.access(path, os.R_OK | os.X_OK):
+                raise PresetError('directory is missing or inaccessible')
+            return path.as_uri(), None
+        except (PresetError, OSError, ValueError) as exc:
+            return Path.home().as_uri(), str(exc) if isinstance(exc, PresetError) else 'invalid local directory URI'
+
+    @classmethod
+    def validate(cls, w):
+        state = w['folio']
+        if w['class'] != FOLIO or not isinstance(state, dict) or state.get('mode') not in ('unknown', 'single', 'dual'):
+            raise PresetError(f'{w["id"]}: invalid Folio mode')
+        panes = state.get('panes')
+        if state['mode'] == 'dual':
+            if (not isinstance(panes, list) or not all(isinstance(p, dict) and 'uri' in p for p in panes)
+                    or tuple(p.get('side') for p in panes) != cls.sides or w.get('uri') is not None):
+                raise PresetError(f'{w["id"]}: Folio dual requires ordered left/right pane records and no window URI')
+        elif 'panes' in state:
+            raise PresetError(f'{w["id"]}: only Folio dual mode accepts pane records')
+
+    @staticmethod
+    def location(uri):
+        return {'uri': uri, 'location_source': 'explicit' if uri else 'unavailable',
+                'location_confidence': 'user-confirmed' if uri else 'unknown'}
+
+    @classmethod
+    def capture(cls, c, ident, overrides, mode, picker):
+        address = c['address']
+        if mode is None:
+            mode = picker.choose_mode(ident)
+        mode = mode or 'unknown'
+        state = {'mode': mode, 'mode_source': 'explicit' if mode != 'unknown' else 'unavailable'}
+        if mode == 'unknown':
+            warn(f'{ident}: Folio pane mode unavailable; use --mode ADDRESS single|dual to record it')
+
+        def capture_folder(side=None):
+            key = f'{address}:{side}' if side else address
+            uri = overrides.get(key)
+            while not uri:
+                uri = picker.choose(c, ident, [], side)
+                if not uri:
+                    suffix = f' {side} pane' if side else ''
+                    warn(f'{ident}{suffix}: Folio location unavailable; saved as null (Home fallback)')
+                    break
+                try:
+                    uri = cls.folder(uri).as_uri()
+                except PresetError as exc:
+                    warn(str(exc))
+                    uri = None
+                    continue
+            return cls.location(uri)
+
+        if mode == 'dual':
+            state['panes'] = [{'side': side, **capture_folder(side)} for side in cls.sides]
+            return {'uri': None, 'folio': state}
+        return {**capture_folder(), 'folio': state}
+
+    @staticmethod
+    def locations(w):
+        return w.get('folio', {}).get('panes') or [w]
+
+
+def saved_clients(hypr, ws):
+    return [c for c in hypr.clients() if c['workspace'].get('id') == ws
+            and c.get('class') not in FOLIO_HELPERS and c.get('initialClass') not in FOLIO_HELPERS]
 
 
 class Runtime:
@@ -636,9 +884,11 @@ class DesktopEntries:
                 self.unique_id(a for a in apps if (a.get_startup_wm_class() or '').casefold() in folded) or
                 self.appimage_source(c, chain, apps))
 
-    def launch(self, app, token):
+    def launch(self, app, token, uris=(), accessibility=False):
         context = self.gio.AppLaunchContext()
         context.setenv('DESKTOP_PRESET_LAUNCH_TOKEN', token)
+        if accessibility:
+            context.setenv('QT_LINUX_ACCESSIBILITY_ALWAYS_ON', '1')
         spawned = set()
 
         def launched(_context, _app, details):
@@ -654,7 +904,7 @@ class DesktopEntries:
             with open(os.devnull, 'r+b') as stdio:
                 fd = stdio.fileno()
                 if not app.launch_uris_as_manager_with_fds(
-                        [], context, self.glib.SpawnFlags.DEFAULT, None, None, None, None, fd, fd, fd):
+                        list(uris), context, self.glib.SpawnFlags.DEFAULT, None, None, None, None, fd, fd, fd):
                     raise PresetError('GIO could not launch the desktop entry')
         except self.glib.Error as exc:
             raise PresetError(str(exc)) from exc
@@ -681,6 +931,8 @@ def launch_info(c, desktop):
     cls = c['class']
     if cls == NAUTILUS:
         return {'argv': ['nautilus', '--new-window'], 'cwd': None}
+    if Folio.ordinary(c):
+        return {'desktop_id': 'folio.desktop', 'argv': None, 'cwd': None}
     if cls.startswith('chrome-') and '__' in cls:
         return {'argv': ['omarchy-launch-webapp', 'https://' + cls[7:].split('__')[0] + '/'], 'cwd': None}
     if cls.startswith('org.omarchy.'):
@@ -713,22 +965,36 @@ def record(w, c):
 
 
 def matches(w, c):
+    if w['class'] == FOLIO:
+        return Folio.ordinary(c)
     return w['class'] in (c.get('class'), c.get('initialClass'))
 
 
-def save(path, ws, force, overrides, hypr, runtime, nautilus, picker=None):
+def save(path, ws, force, overrides, hypr, runtime, nautilus, picker=None, modes=None):
     if path.exists() and not force:
         raise PresetError('preset exists; use save --force for an explicit backed-up recapture')
     hypr.check_policy()
     workarea = hypr.context(ws)
-    clients = sorted([c for c in hypr.clients() if c['workspace']['id'] == ws],
-                     key=lambda c: (*c['at'], c['address']))
+    clients = sorted(saved_clients(hypr, ws), key=lambda c: (*c['at'], c['address']))
     if not clients:
         raise PresetError('workspace is empty')
-    unknown = set(overrides) - {c['address'] for c in clients if c['class'] == NAUTILUS}
-    if unknown:
-        raise PresetError('location overrides must reference Nautilus addresses on the saved workspace')
-    overrides = {address: normalize_uri(uri) for address, uri in overrides.items()}
+    managers = {c['address']: c['class'] for c in clients if c['class'] == NAUTILUS or Folio.ordinary(c)}
+    modes = modes or {}
+    for address, mode in modes.items():
+        if managers.get(address) != FOLIO or mode not in ('single', 'dual'):
+            raise PresetError('--mode requires a Folio address on the saved workspace and single or dual')
+    overrides = dict(overrides)
+    for selector, uri in overrides.items():
+        address, sep, side = selector.partition(':')
+        manager = managers.get(address)
+        if not manager:
+            raise PresetError('location overrides must reference a file manager on the saved workspace')
+        if sep and (modes.get(address) != 'dual' or side not in Folio.sides):
+            raise PresetError('pane overrides require ADDRESS:left or ADDRESS:right and --mode ADDRESS dual')
+        if not sep and modes.get(address) == 'dual':
+            raise PresetError('use separate left/right location overrides for dual mode')
+        overrides[selector] = Folio.folder(uri).as_uri() if manager == FOLIO else normalize_uri(uri)
+    expected = {c['address']: fingerprint(c) for c in clients}
     bindings, snapshot = capture_locations(hypr, runtime, nautilus) if any(
         c['class'] == NAUTILUS for c in clients) else ({}, None)
     picker = picker or LocationPicker(hypr, False)
@@ -740,6 +1006,12 @@ def save(path, ws, force, overrides, hypr, runtime, nautilus, picker=None):
         ident = f'w{index}'
         w = {'id': ident, 'class': c['class'], 'title_hint': c.get('title', ''),
              **launch_info(c, desktop), 'floating': c['floating'], 'rect': c['at'] + c['size']}
+        if Folio.ordinary(c):
+            mode = modes.get(c['address'])
+            if not mode and c['address'] in overrides:
+                # A window-level override is valid with an unknown mode.
+                mode = 'unknown'
+            w.update(Folio.capture(c, ident, overrides, mode, picker))
         if c['class'] == NAUTILUS:
             binding = bindings.get(c['address'])
             uri = overrides.get(c['address']) or explicit_location(runtime, c)
@@ -776,12 +1048,12 @@ def save(path, ws, force, overrides, hypr, runtime, nautilus, picker=None):
                  'or edit argv before cold loading')
         windows.append(w)
         journal[ident] = record(w, c)
+        journal[ident]['fingerprint'] = expected[c['address']]
         print(f'{ident}: {c["address"]} {c["class"]}')
     # A graphical picker may briefly tile itself and close asynchronously.
-    expected = {c['address']: fingerprint(c) for c in clients}
     deadline = time.monotonic() + 1
     while True:
-        latest = [c for c in hypr.clients() if c['workspace']['id'] == ws]
+        latest = saved_clients(hypr, ws)
         if {c['address']: fingerprint(c) for c in latest} == expected:
             break
         if time.monotonic() >= deadline:
@@ -835,8 +1107,8 @@ class Loader:
 
     def plan(self, data, path, ws):
         clients = self.h.clients()
-        local = [c for c in clients if c['workspace']['id'] == ws]
-        snapshot = self.n.snapshot()
+        local = [c for c in clients if c['workspace'].get('id') == ws]
+        snapshot = self.n.snapshot() if any(w['class'] == NAUTILUS for w in data['windows']) else None
         state = self.rt.data['loads'].get(self.rt.key(path, ws), {'instances': {}})
         by_address = {c['address']: c for c in local}
         selected, consumed = {}, set()
@@ -860,6 +1132,9 @@ class Loader:
                     if actual is None:
                         warn(f'{w["id"]}: reusing the explicit saved address association; '
                              'the current Nautilus location cannot be verified for this untracked window')
+                if w['class'] == FOLIO:
+                    warn(f'{w["id"]}: reusing the tracked Folio window without navigating it; '
+                         'its current folder and pane mode are unverified')
                 selected[w['id']] = c
                 consumed.add(c['address'])
             else:
@@ -867,7 +1142,7 @@ class Loader:
         # Preflight all reuse before mutations. Exact-class/title matching is
         # only a hint, never a persistent identity for indistinguishable windows.
         for w in unresolved:
-            if 'desktop_id' in w:
+            if 'desktop_id' in w or w['class'] == FOLIO:
                 # Class alone does not identify a preexisting desktop-entry instance.
                 continue
             candidates = [c for c in local if c['address'] not in consumed and matches(w, c)]
@@ -905,28 +1180,43 @@ class Loader:
                 pass  # Locations were resolved independently, with per-instance Home fallback.
             elif 'desktop_id' in w:
                 self.desktop_app(w)
+            elif w['class'] == FOLIO:
+                self.check_folio()
             elif not w.get('argv'):
                 raise PresetError(f'{w["id"]}: launch target unavailable; use launch set or edit argv')
             elif w.get('cwd') and not Path(w['cwd']).is_dir():
                 raise PresetError(f'{w["id"]}: launch cwd unavailable')
         return selected, state
 
+    @staticmethod
+    def check_folio():
+        if not shutil.which('folio'):
+            raise PresetError('Folio executable is unavailable; install the file manager to load this instance')
+
     def launch(self, w, ws, state, persist):
         before = {c['address'] for c in self.h.clients()}
         dbus_before = self.n.snapshot() if w['class'] == NAUTILUS else None
         app = self.desktop_app(w) if 'desktop_id' in w else None
         argv = ['nautilus', '--new-window', w['uri']] if w['class'] == NAUTILUS else w.get('argv')
+        folio = w['class'] == FOLIO
+        dual = folio and '_folio_right_uri' in w
+        if folio:
+            argv = ['folio', w['_folio_launch_uri']]
         state['instances'][w['id']] = {'pending': True, 'before': sorted(before)}
         persist()
         token = uuid4().hex if app else None
         try:
             if app:
                 print(f'Launch {w["id"]}: desktop entry {w["desktop_id"]}')
-                spawned = self.desktop.launch(app, token)
+                if folio:
+                    spawned = self.desktop.launch(app, token, [w['_folio_launch_uri']], accessibility=dual)
+                else:
+                    spawned = self.desktop.launch(app, token)
             else:
                 print(f'Launch {w["id"]}: {shlex.join(argv)}')
+                env = dict(os.environ, QT_LINUX_ACCESSIBILITY_ALWAYS_ON='1') if dual else None
                 proc = subprocess.Popen(argv, cwd=w.get('cwd'), stdin=subprocess.DEVNULL,
-                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
                                         start_new_session=True)
                 self.processes.append(proc)
         except (OSError, PresetError) as exc:
@@ -945,6 +1235,12 @@ class Loader:
                     identity in spawned or identity[0] == owner or
                     env.get(b'DESKTOP_PRESET_LAUNCH_TOKEN') == token
                     for identity, env in process_chain(c.get('pid'), (b'DESKTOP_PRESET_LAUNCH_TOKEN',)))]
+            elif folio and not app:
+                candidates = [c for c in candidates if c.get('pid') == proc.pid]
+                if not candidates and proc.poll() not in (None, 0):
+                    state['instances'].pop(w['id'])
+                    persist()
+                    raise PresetError(f'{w["id"]}: Folio exited before mapping a window')
             if len(candidates) > 1:
                 raise PresetError(f'{w["id"]}: multiple new matching windows; refusing an unproven association')
             if candidates:
@@ -991,9 +1287,43 @@ class Loader:
                      'the requested location was passed directly as argv')
         # The selected address is new, never an old foreign-workspace match.
         self.h.move(found['address'], ws)
-        state['instances'][w['id']] = record(w, found)
+        association = record(w, found)
+        state['instances'][w['id']] = association
         persist()
+        if dual:
+            self.restore_folio_panes(w, found, association['fingerprint'], ws)
         return found
+
+    def restore_folio_panes(self, w, c, identity, ws):
+        helper = Path(__file__).with_name('desktop-preset-folio-panes')
+        pid, start, *_ = identity
+        try:
+            if not start:
+                raise PresetError('new Folio process identity unavailable')
+            result = subprocess.run(
+                [sys.executable, str(helper), c['address'], str(pid), start, json.dumps(c.get('stableId')),
+                 str(ws), w['_folio_launch_uri'], w['_folio_right_uri']],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=9)
+            if result.returncode:
+                raise PresetError(result.stderr.strip() or 'Folio accessibility verification failed')
+            print(f'{w["id"]}: Folio split and both folders verified')
+        except (PresetError, OSError, subprocess.SubprocessError) as exc:
+            if isinstance(exc, subprocess.TimeoutExpired):
+                exc = 'Folio accessibility verification timed out'
+            warn(f'{w["id"]}: partial Folio restore; split/right folder could not be verified ({exc})')
+
+    def prepare_folio(self, w):
+        dual = w.get('folio', {}).get('mode') == 'dual'
+        ident = w['id']
+        for location in Folio.locations(w):
+            side = location.get('side') if dual else None
+            uri, reason = Folio.target(location.get('uri'))
+            w['_folio_right_uri' if side == 'right' else '_folio_launch_uri'] = uri
+            if reason:
+                label = f'{ident}/{side}' if side else ident
+                self.fallbacks[label] = reason
+                warn(f'{label}: {reason}; Folio launch target is Home')
+        w['cwd'] = None
 
     def settle(self):
         time.sleep(0.15)
@@ -1010,6 +1340,8 @@ class Loader:
                     w['_fallback'] = True
                     self.fallbacks[w['id']] = reason
                     warn(f'{w["id"]}: {reason}; opening a separate Nautilus Home window')
+            elif w['class'] == FOLIO:
+                self.prepare_folio(w)
         self.h.check_policy()
         workarea = self.h.context(ws)
         key = self.rt.key(path, ws)
@@ -1019,6 +1351,8 @@ class Loader:
                     self.desktop_app(w)
                     if dry:
                         print(f'{w["id"]}: desktop entry {w["desktop_id"]} available')
+                elif w['class'] == FOLIO:
+                    self.check_folio()
         if dry:
             print(f'Would reconcile {len(data["windows"])} distinct instances on workspace {ws}; '
                   'stage, replay splits and verify rectangles. No launches or dispatches.')
@@ -1026,7 +1360,7 @@ class Loader:
                 print('Would close windows on the target workspace first.')
             return
         if clear:
-            doomed = [c for c in self.h.clients() if c['workspace']['id'] == ws]
+            doomed = [c for c in self.h.clients() if c['workspace'].get('id') == ws]
             if doomed and not yes:
                 with open('/dev/tty', 'r+') as tty:
                     tty.write(f'Close {len(doomed)} windows on workspace {ws}? [y/N] ')
@@ -1036,7 +1370,7 @@ class Loader:
             for c in doomed:
                 self.h.dispatch(f'hl.dsp.window.close({{ window = "address:{safe_address(c["address"])}" }})')
             deadline = time.monotonic() + 4
-            while any(c['workspace']['id'] == ws for c in self.h.clients()):
+            while any(c['workspace'].get('id') == ws for c in self.h.clients()):
                 if time.monotonic() > deadline:
                     raise PresetError('some windows did not close')
                 time.sleep(self.wait)
@@ -1075,7 +1409,7 @@ class Loader:
                 if self.current(addresses[anchor])['floating']:
                     raise PresetError(f'{anchor}: compositor made a saved tiled window floating (size constraints)')
             for step in steps:
-                self.assert_present(addresses, ws, allow_stage=True)
+                self.assert_present(addresses, ws, stage=stage)
                 self.h.focus(addresses[step['focus']])
                 self.h.dispatch(f'hl.dsp.layout("preselect {step["dir"]}")')
                 self.h.move(addresses[step['new']], ws, True)
@@ -1108,16 +1442,16 @@ class Loader:
             raise PresetError('selected window closed during restore')
         return c
 
-    def assert_present(self, addresses, ws, allow_stage=False):
-        if not allow_stage:
-            extras = [c for c in self.h.clients() if c['workspace']['id'] == ws
+    def assert_present(self, addresses, ws, stage=None):
+        if stage is None:
+            extras = [c for c in self.h.clients() if c['workspace'].get('id') == ws
                       and c['address'] not in addresses.values()]
             if extras:
                 raise PresetError('unassigned window appeared during restore; stopping layout changes')
         for address in addresses.values():
             c = self.current(address)
-            name = c['workspace'].get('name', '')
-            if c['workspace']['id'] != ws and not (allow_stage and name.startswith('special:desktop_preset_v2_')):
+            space = c['workspace']
+            if space.get('id') != ws and not (stage and space.get('name') == stage):
                 raise PresetError('selected window moved during restore; refusing to take it back')
 
     def restore_float(self, w, address, old, area):
@@ -1153,8 +1487,30 @@ class Loader:
 
 
 def location_report(data):
+    folio_total = folio_known = folio_fallback = 0
     total = known = fallback = 0
     for w in data['windows']:
+        if w['class'] == FOLIO:
+            mode = w.get('folio', {}).get('mode', 'legacy-unrecorded')
+            for location in Folio.locations(w):
+                uri = location.get('uri')
+                target, reason = Folio.target(uri)
+                folio_total += 1
+                try:
+                    Folio.folder(uri)
+                    folio_known += 1
+                except (PresetError, ValueError, OSError):
+                    pass
+                folio_fallback += int(bool(reason))
+                side = location.get('side') if mode == 'dual' else None
+                print(json.dumps({'id': w['id'], 'mode': mode, 'side': side, 'uri': uri,
+                                  'mode_source': w.get('folio', {}).get('mode_source', 'unavailable'),
+                                  'source': location.get('location_source', 'legacy-v2'),
+                                  'confidence': location.get('location_confidence', 'unknown'),
+                                  'target_uri': target, 'fallback': reason,
+                                  'restore': 'requires accessibility verification' if side == 'right' else 'folder launch'},
+                                 ensure_ascii=False))
+            continue
         if w['class'] != NAUTILUS:
             continue
         total += 1
@@ -1169,6 +1525,10 @@ def location_report(data):
                           'uri': w.get('uri'), 'load_uri': target, 'fallback': reason}, ensure_ascii=False))
     print(f'Nautilus URI coverage: {known}/{total}; Home fallback: {fallback}/{total}. '
           'Missing locations are recoverable; validation does not change the preset.')
+    if folio_total:
+        print(f'Folio local URI coverage: {folio_known}/{folio_total}; '
+              f'Home targets: {folio_fallback}/{folio_total}. '
+              'Dual-pane restore requires supported Folio accessibility controls.')
 
 
 def update_instance(path, data, runtime, ident, explicit_uri=None):
@@ -1218,13 +1578,17 @@ def main():
     parser.add_argument('-c', '--clear', action='store_true')
     parser.add_argument('-y', '--yes', action='store_true')
     parser.add_argument('--retry-pending', action='store_true')
-    parser.add_argument('--location', action='append', nargs=2, default=[], metavar=('ADDRESS', 'URI'))
+    parser.add_argument('--location', action='append', nargs=2, default=[], metavar=('ADDRESS[:SIDE]', 'URI'))
+    parser.add_argument('--mode', action='append', nargs=2, default=[], metavar=('ADDRESS', 'single|dual'),
+                        help='explicitly record the Folio pane mode during save')
     interaction = parser.add_mutually_exclusive_group()
     interaction.add_argument('--interactive', dest='interactive', action='store_true', default=None,
                              help='offer a per-window folder/URI dialog during save (also without a TTY)')
     interaction.add_argument('--non-interactive', dest='interactive', action='store_false',
                              help='save unknown locations as null without prompting')
     args = parser.parse_args()
+    if args.action != 'save' and (args.mode or args.location):
+        raise PresetError('--mode and --location are save options')
     directory = Path(os.environ.get('DESKTOP_PRESET_DIR', Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'desktop_preset'))
     hypr, runtime, nautilus = Hypr(), Runtime(), Nautilus()
     if args.action in ('location', 'launch'):
@@ -1260,23 +1624,43 @@ def main():
             return
         if args.action == 'location':
             data = validate(read_json(path))
-            w = next((w for w in data['windows'] if w['id'] == ident and w['class'] == NAUTILUS), None)
+            instance, sep, side = ident.partition(':')
+            w = next((w for w in data['windows'] if w['id'] == instance and w['class'] in (NAUTILUS, FOLIO)), None)
             if not w:
-                raise PresetError('no Nautilus instance with that ID (legacy presets must be recaptured explicitly)')
-            w['uri'] = normalize_uri(value)
-            w['location_source'] = 'explicit'
-            w['location_confidence'] = 'user-confirmed'
-            update_instance(path, data, runtime, ident, explicit_uri=w['uri'])
+                raise PresetError('no file-manager instance with that ID (legacy v1 presets require explicit recapture)')
+            if w['class'] == FOLIO:
+                locations = Folio.locations(w)
+                if sep or len(locations) == 2:
+                    location = next((p for p in locations if p.get('side') == side and side in Folio.sides), None)
+                    if location is None:
+                        raise PresetError('use ID:left or ID:right for a saved dual-pane Folio instance')
+                else:
+                    location = w
+                location.update(Folio.location(Folio.folder(value).as_uri()))
+                update_instance(path, data, runtime, instance)
+            else:
+                if sep:
+                    raise PresetError('pane selectors apply only to dual-pane Folio')
+                w.update(Folio.location(normalize_uri(value)))
+                update_instance(path, data, runtime, ident, explicit_uri=w['uri'])
             print(f'Location set for {name}/{ident}.')
             return
         ws = args.workspace if args.workspace is not None else hypr.query('activeworkspace')['id']
         if ws <= 0:
             raise PresetError('workspace must be a positive number')
         if args.action == 'inspect':
-            bindings, snapshot = capture_locations(hypr, runtime, nautilus)
+            clients = saved_clients(hypr, ws)
+            bindings, snapshot = capture_locations(hypr, runtime, nautilus) if any(
+                c['class'] == NAUTILUS for c in clients) else ({}, None)
             total = known = 0
-            for c in hypr.clients():
-                if c['workspace']['id'] == ws:
+            folio_total = 0
+            for c in clients:
+                if Folio.ordinary(c):
+                    folio_total += 1
+                    print(json.dumps({'address': c['address'], 'class': FOLIO, 'rect': c['at'] + c['size'],
+                                      'uri': None, 'source': 'unavailable', 'mode': 'unknown',
+                                      'pane_coverage': None, 'load_fallback': 'Home if saved without URI'}))
+                else:
                     binding = bindings.get(c['address'])
                     uri = explicit_location(runtime, c) if c['class'] == NAUTILUS else None
                     source = 'explicit' if uri else 'unavailable'
@@ -1291,6 +1675,9 @@ def main():
                                       'tab_count': len(snapshot['windows'].get(binding['object'], [])) if binding else None,
                                       'load_fallback': 'Home if saved without URI' if c['class'] == NAUTILUS and not uri else None}, ensure_ascii=False))
             print(f'Nautilus proven/explicit URI coverage: {known}/{total}; unresolved: {total-known}.', file=sys.stderr)
+            if folio_total:
+                print(f'Folio automatic URI coverage: 0 windows of {folio_total}; pane modes and coverage unavailable.',
+                      file=sys.stderr)
         elif args.action == 'save':
             if args.dry_run:
                 print('Would save a v2 snapshot; no preset or windows changed.')
@@ -1298,9 +1685,10 @@ def main():
                 picker = LocationPicker(hypr, args.interactive)
                 original = hypr.query('activewindow').get('address') if picker.enabled else None
                 try:
-                    save(path, ws, args.force, dict(args.location), hypr, runtime, nautilus, picker)
+                    save(path, ws, args.force, dict(args.location), hypr, runtime, nautilus, picker, dict(args.mode))
                 finally:
-                    if original and any(c['address'] == original for c in hypr.clients()):
+                    if (original and picker.focused and hypr.query('activewindow').get('address') == picker.focused
+                            and any(c['address'] == original for c in hypr.clients())):
                         hypr.focus(original)
         else:
             Loader(hypr, runtime, nautilus, float(os.environ.get('DESKTOP_PRESET_TIMEOUT', '20'))).load(
@@ -1310,6 +1698,9 @@ def main():
 if __name__ == '__main__':
     try:
         sys.exit(main() or 0)
+    except KeyboardInterrupt:
+        print('error: interrupted', file=sys.stderr)
+        sys.exit(130)
     except (PresetError, ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         print(f'error: {exc}', file=sys.stderr)
         sys.exit(1)

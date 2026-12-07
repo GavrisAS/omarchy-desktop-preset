@@ -67,13 +67,14 @@ the parent's cell, between 0.05 and 0.95, including gap/border midpoints.
 help disambiguate workspace-local candidates; it never serves as a persistent
 window identity. Non-Nautilus instances can use an optional `desktop_id`, such
 as `sample-app.desktop`. Load resolves it in the current XDG data directories
-and launches the entry through GIO with no file or URL operands. When present,
+and launches the entry through GIO. Folio receives its local folder URI as an
+operand. Ordinary applications have no file or URL operands. When present,
 `desktop_id` takes precedence over `argv` and `cwd`; new desktop-entry captures
 set both to null. A missing or unusable entry causes a launch preflight error.
 
 `argv` is an array passed directly to the process launcher. `cwd` is an
-absolute path or null. A cold load of an instance without a desktop ID or
-Nautilus location requires usable argv. The command
+absolute path or null. A cold load of an ordinary application without a
+desktop ID requires usable argv. The command
 `desktop_preset launch set NAME ID DESKTOP_ID` validates the selected entry,
 creates a timestamped backup and atomically changes that instance's launch
 metadata. The workspace arrangement and other instances stay intact.
@@ -88,6 +89,28 @@ or `unavailable`. Optional `location_confidence` is `user-confirmed`, `proven`, 
 Unknown/unavailable data is never inferred from another window of the same class.
 The `location set` helper changes one URI while preserving IDs, geometry, launch
 metadata and unrelated autostart assignments.
+
+An exact `folio` instance can carry optional `folio` metadata in v2:
+
+```json
+{
+  "mode": "dual",
+  "mode_source": "explicit",
+  "panes": [
+    {"side": "left", "uri": "file:///tmp/first", "location_source": "explicit", "location_confidence": "user-confirmed"},
+    {"side": "right", "uri": null, "location_source": "unavailable", "location_confidence": "unknown"}
+  ]
+}
+```
+
+In dual mode, the window-level `uri` is null or absent. Both pane records are
+required, in left/right order, including when both URIs are equal. `single`
+and `unknown` use the existing window-level `uri` and omit the `panes` list.
+A v2 Folio window without the `folio` field has no recorded mode. Its existing
+window-level URI remains readable, and an absent URI defaults to Home. Capture
+records modes and choices explicitly. Both panes belong to one window ID and
+one Dwindle leaf. See [Folio folders and panes](folio.md) for the restore
+requirements and fallback behavior.
 
 The session journal is stored separately under the user's private runtime
 directory. It contains temporary addresses, process-lifetime fingerprints,

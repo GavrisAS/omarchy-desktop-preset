@@ -43,8 +43,8 @@ usage:
   desktop_preset clear [options]          close windows on a workspace
   desktop_preset edit <name>              open a preset in $EDITOR
   desktop_preset inspect [-w N]          show instance addresses and known URIs
-  desktop_preset validate NAME           check desktop entries and Nautilus locations
-  desktop_preset location set NAME ID URI  set a v2 Nautilus instance location
+  desktop_preset validate NAME           check desktop entries and file-manager locations
+  desktop_preset location set NAME ID[:SIDE] URI  set a file-manager folder target
   desktop_preset launch set NAME ID DESKTOP_ID  set a v2 instance desktop entry
   desktop_preset autostart list [--raw]   show which workspace loads what at login
   desktop_preset autostart set <name> -w N    auto-load <name> on workspace N at login
@@ -63,8 +63,9 @@ load-only options:
 
 save-only options:
   -f, --force               overwrite an existing preset of the same name
-      --location ADDRESS URI  explicitly capture this Nautilus window's URI
-      --interactive           offer a folder/URI dialog for each unknown window
+      --location ADDRESS[:SIDE] URI  set a file-manager window or left/right pane target
+      --mode ADDRESS single|dual     explicitly record the Folio layout
+      --interactive           offer a folder/URI dialog for each unknown target
       --non-interactive       keep unknown URI null; load uses Home
 
 v2 load recovery:

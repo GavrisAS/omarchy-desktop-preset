@@ -198,13 +198,14 @@ class FakeHypr:
             return unittest.mock.Mock()
         addr = hex(self.next_id)
         self.next_id += 1
-        cls = N if argv[0] == 'nautilus' else G
+        cls = {'nautilus': N, 'folio': v2.FOLIO}.get(argv[0], G)
+        pid = self.next_id if cls == v2.FOLIO else 0
         c = dict(address=addr, workspace=dict(id=self.active, name=str(self.active)),
-                 **{'class': cls}, title='identical', pid=0, at=[0, 0], size=[100, 100], floating=False)
+                 **{'class': cls}, title='identical', pid=pid, at=[0, 0], size=[100, 100], floating=False)
         self.pending.append([self.slow, c])
         if cls == N:
             self.n.windows[f'/window/{addr}'] = [argv[-1]]
-        return unittest.mock.Mock()
+        return unittest.mock.Mock(pid=pid, **{'poll.return_value': None})
 
 
 class V2Tests(unittest.TestCase):
