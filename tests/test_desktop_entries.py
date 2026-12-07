@@ -239,6 +239,7 @@ class DesktopRestoreTests(unittest.TestCase):
         self.engine.wait = .001
         self.engine.settle = lambda: None
         self.desktop = Mock()
+        self.desktop.get.return_value.get_boolean.return_value = False
         self.desktop.owner_pid.return_value = None
         self.engine.desktop = self.desktop
 
@@ -289,6 +290,53 @@ class DesktopRestoreTests(unittest.TestCase):
             self.engine.load(self.path, 5)
         self.assertEqual(self.h.get('0x10')['workspace']['id'], 3)
         self.assertEqual(self.h.get('0x11')['workspace']['id'], 5)
+
+    def test_singleton_handoff_replays_stacked_windows(self):
+        tree = node('x', .33, node('y', .35, 'top', 'bottom'), 'a')
+        folios = [{**window(ident, v2.FOLIO), 'uri': self.root.as_uri()} for ident in ('top', 'bottom')]
+        self.write(*folios, self.desktop_window(), tree=tree)
+        self.desktop.get.return_value.get_startup_wm_class.return_value = CLASS
+        self.h.windows = [self.client('0x10', 10, 3)]
+
+        def forward(_app, _token):
+            self.h.pending = [[1, {**self.client('0x11', 10, 5),
+                                   'initialClass': CLASS, 'mapped': True}]]
+            return set()
+
+        self.desktop.launch.side_effect = forward
+        with patch.object(v2.subprocess, 'Popen', side_effect=self.h.popen), \
+                patch.object(v2.Loader, 'check_folio'), \
+                patch.object(v2, 'process_chain', side_effect=lambda pid, _: iter([((pid, '1'), {})])):
+            self.engine.load(self.path, 5)
+            self.engine.load(self.path, 5)
+        instances = self.rt.data['loads'][self.rt.key(self.path, 5)]['instances']
+        self.assertEqual(instances['a']['address'], '0x11')
+        top, bottom = (self.h.get(instances[ident]['address']) for ident in ('top', 'bottom'))
+        self.assertNotEqual(top['address'], bottom['address'])
+        self.assertEqual(top['at'][0], bottom['at'][0])
+        self.assertLess(top['at'][1], bottom['at'][1])
+        self.assertEqual(self.h.get('0x10')['workspace']['id'], 3)
+        self.desktop.launch.assert_called_once()
+
+    def test_singleton_handoff_rejects_foreign_or_ambiguous_windows(self):
+        self.write(self.desktop_window(), tree={'id': 'a'})
+        self.desktop.get.return_value.get_startup_wm_class.return_value = CLASS
+        for workspaces, diagnostic in (((3,), 'timed out'), ((5, 5), 'multiple new matching windows')):
+            with self.subTest(workspaces=workspaces):
+                self.h.windows = []
+                self.h.dispatches.clear()
+
+                def forward(_app, _token, target_workspaces=workspaces):
+                    self.h.pending = [[1, {**self.client(hex(16 + i), 10, ws),
+                                           'initialClass': CLASS, 'mapped': True}]
+                                      for i, ws in enumerate(target_workspaces)]
+                    return set()
+
+                self.desktop.launch.side_effect = forward
+                with (patch.object(v2, 'process_chain', return_value=[((10, '1'), {})]),
+                      self.assertRaisesRegex(v2.PresetError, diagnostic)):
+                    self.engine.load(self.path, 5, retry=True)
+                self.assertFalse(any(isinstance(d, tuple) and d[0] == 'move' for d in self.h.dispatches))
 
     def test_occupied_same_class_requires_a_journal_binding(self):
         self.write(self.desktop_window(), tree={'id': 'a'})

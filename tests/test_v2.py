@@ -110,6 +110,13 @@ class FakeHypr:
                 self.pending.remove(pending)
         return copy.deepcopy(self.windows)
 
+    def query(self, what):
+        if what == 'activewindow':
+            return next((c for c in self.windows if c['address'] == self.focused), {})
+        if what == 'activeworkspace':
+            return {'id': self.active}
+        raise AssertionError(what)
+
     def focus(self, addr):
         self.focused = addr
         self.active = self.get(addr)['workspace']['id']
@@ -489,6 +496,18 @@ class V2Tests(unittest.TestCase):
         self.h.windows[0]['size'][0]+=30
         with self.assertRaisesRegex(v2.PresetError,'rendered geometry'):
             self.engine.verify(data,addresses,1,data['workarea'])
+
+    def test_wrong_split_direction_stops_before_resize(self):
+        self.write(preset([window('top'), window('bottom')], node('y', .35, 'top', 'bottom')))
+        dispatch = self.h.dispatch
+
+        def ignore_preselect_down(code):
+            dispatch(code.replace('preselect d', 'preselect r'))
+
+        with (patch.object(self.h, 'dispatch', side_effect=ignore_preselect_down),
+              self.assertRaisesRegex(v2.PresetError, 'split direction or position')):
+            self.engine.load(self.path, 1)
+        self.assertFalse(any('splitratio' in command for command in self.h.dispatches))
 
 
 if __name__=='__main__':

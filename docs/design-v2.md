@@ -19,14 +19,24 @@ Without a valid journal, only uniquely identifiable workspace-local candidates
 may be reused. Ambiguous occupied workspaces fail before launching or moving.
 Each launch snapshots addresses and waits for one new matching address; a
 timeout is journaled and blocks blind retries within that compositor session.
+An XDG launcher can forward its request to an already-running process over
+private IPC. The receiving process cannot inherit the GIO launch token. For
+non-D-Bus desktop entries with an exact `StartupWMClass` matching the saved
+class, accept a new window from a process that predates the launch if it is the
+sole new matching window on the active target workspace. Both compositor
+classes must match, and the mapped address, identity and rectangle must agree across
+consecutive snapshots. Existing addresses, foreign-workspace candidates and
+multiple local matches are excluded from this fallback.
 No rules, watchers, routing, or global layout options are installed.
 
 All selected tiled windows are staged before replay. Each insertion uses the
 exact focus address and `preselect` direction. Require active-window splitting
 and preserved split directions; do not change global policy. Set the new parent
-ratio immediately with `splitratio <value> exact`, before subdividing either
-child. Ratios come from gap midpoints and the monitor workarea. Validate rendered
-rectangles after replay; constraints and unsupported settings produce failures.
+ratio with `splitratio <value> exact` after verifying that the two tiled windows
+occupy the expected sides of the split. Recheck the geometry before
+subdividing either child. Ratios come from gap midpoints and the monitor
+workarea. Validate rendered rectangles after replay. Constraints and
+unsupported settings produce failures.
 Rectangles alone cannot distinguish geometrically equivalent trees (for example
 an aligned 2x2 grid); infer a deterministic guillotine tree, without claiming
 access to Hyprland's private internal tree.

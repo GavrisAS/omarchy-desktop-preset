@@ -41,6 +41,11 @@ unusable local folders fall back to Home. GVfs and non-file URIs fall back
 without attempting to connect or mount. A missing application or desktop
 entry is a launch error.
 
+Each Folio window takes its saved position in the Dwindle tree. A stacked pair
+can share a column alongside other applications, with independent window IDs,
+pane modes and folder targets. Dwindle ratios divide the workspace between
+windows. Folio's pane controls divide the contents of an individual window.
+
 A fresh Folio 0.8.4 window starts in single mode. For an explicit dual record,
 the loader enables Qt accessibility only in the newly launched Folio process.
 It requires a focused Hyprland window with the same address, PID, process start

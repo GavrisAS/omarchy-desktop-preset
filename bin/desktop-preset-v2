@@ -1203,6 +1203,11 @@ class Loader:
         argv = ['nautilus', '--new-window', w['uri']] if w['class'] == NAUTILUS else w.get('argv')
         folio = w['class'] == FOLIO
         dual = folio and '_folio_right_uri' in w
+        # A non-D-Bus singleton may receive the launch over its own IPC. Its
+        # existing process cannot inherit the new GIO launch token.
+        handoff = (app and not folio and not app.get_boolean('DBusActivatable')
+                   and app.get_startup_wm_class() == w['class'])
+        launch_tick = int(time.clock_gettime(time.CLOCK_BOOTTIME) * os.sysconf('SC_CLK_TCK')) if handoff else 0
         if folio:
             argv = ['folio', w['_folio_launch_uri']]
         state['instances'][w['id']] = {'pending': True, 'before': sorted(before)}
@@ -1230,14 +1235,38 @@ class Loader:
         found = None
         binding = None
         verified = False
+        previous_handoff = None
         while time.monotonic() < deadline:
-            candidates = [c for c in self.h.clients() if c['address'] not in before and matches(w, c)]
+            candidates = [c for c in self.h.clients() if c['address'] not in before
+                          and c.get('mapped', True) and matches(w, c)]
             if app and candidates:
                 owner = self.desktop.owner_pid(app)
-                candidates = [c for c in candidates if any(
-                    identity in spawned or identity[0] == owner or
-                    env.get(b'DESKTOP_PRESET_LAUNCH_TOKEN') == token
-                    for identity, env in process_chain(c.get('pid'), (b'DESKTOP_PRESET_LAUNCH_TOKEN',)))]
+                local = [c for c in candidates if c['workspace'].get('id') == ws]
+                proven, forwarded = [], []
+                for c in candidates:
+                    chain = list(process_chain(c.get('pid'), (b'DESKTOP_PRESET_LAUNCH_TOKEN',)))
+                    if any(identity in spawned or identity[0] == owner or
+                           env.get(b'DESKTOP_PRESET_LAUNCH_TOKEN') == token for identity, env in chain):
+                        proven.append(c)
+                    elif (handoff and c in local and c.get('mapped') and chain
+                          and c['class'] == c.get('initialClass') == w['class']
+                          and 0 < int(chain[0][0][1]) < launch_tick):
+                        forwarded.append(c)
+                if forwarded and len(local) > 1:
+                    raise PresetError(f'{w["id"]}: multiple new matching windows on the target workspace')
+                # Require the same mapped window and rectangle in successive
+                # snapshots before accepting the workspace-local handoff.
+                current_handoff = None
+                if forwarded and not proven:
+                    c = forwarded[0]
+                    current_handoff = (c['address'], fingerprint(c), c['at'], c['size'])
+                    if (current_handoff == previous_handoff
+                            and self.h.query('activeworkspace').get('id') == ws):
+                        proven.append(c)
+                previous_handoff = current_handoff
+                candidates = proven
+            elif app:
+                previous_handoff = None
             elif folio and not app:
                 candidates = [c for c in candidates if c.get('pid') == proc.pid]
                 if not candidates and proc.poll() not in (None, 0):
@@ -1289,7 +1318,8 @@ class Loader:
                 warn(f'{w["id"]}: Nautilus displayed folder unverified (D-Bus correlation unavailable); '
                      'the requested location was passed directly as argv')
         # The selected address is new, never an old foreign-workspace match.
-        self.h.move(found['address'], ws)
+        if found['workspace'].get('id') != ws:
+            self.h.move(found['address'], ws)
         association = record(w, found)
         state['instances'][w['id']] = association
         persist()
@@ -1393,8 +1423,9 @@ class Loader:
                 state['instances'][w['id']] = record(w, selected[w['id']])
                 persist()
         addresses = {i: c['address'] for i, c in selected.items()}
+        identities = {c['address']: state['instances'][i]['fingerprint'] for i, c in selected.items()}
         # All existing windows must still be on the intended workspace.
-        self.assert_present(addresses, ws)
+        self.assert_present(addresses, ws, identities=identities)
         stage = f'special:desktop_preset_v2_{os.getpid()}'
         try:
             for w in data['windows']:
@@ -1409,28 +1440,32 @@ class Loader:
             if anchor:
                 self.h.move(addresses[anchor], ws, True)
                 self.settle()
-                if self.current(addresses[anchor])['floating']:
+                clients = self.assert_present(addresses, ws, stage=stage, identities=identities)
+                c = clients[addresses[anchor]]
+                if c['workspace'].get('id') != ws or c['floating']:
                     raise PresetError(f'{anchor}: compositor made a saved tiled window floating (size constraints)')
             for step in steps:
-                self.assert_present(addresses, ws, stage=stage)
-                self.h.focus(addresses[step['focus']])
+                first, second = addresses[step['focus']], addresses[step['new']]
+                self.focus_split_anchor(first, ws)
                 self.h.dispatch(f'hl.dsp.layout("preselect {step["dir"]}")')
-                self.h.move(addresses[step['new']], ws, True)
+                self.h.move(second, ws, True)
                 self.settle()
-                if self.current(addresses[step['new']])['floating']:
-                    raise PresetError(f'{step["new"]}: cannot tile under current application constraints')
-                self.h.focus(addresses[step['focus']])
+                clients = self.assert_present(addresses, ws, stage=stage, identities=identities)
+                self.verify_split(step, clients[first], clients[second], ws)
+                self.focus_split_anchor(first, ws)
                 self.h.dispatch(f'hl.dsp.layout("splitratio {2 * step["ratio"]:.10f} exact")')
                 self.settle()
+                clients = self.assert_present(addresses, ws, stage=stage, identities=identities)
+                self.verify_split(step, clients[first], clients[second], ws)
             for w in data['windows']:
                 if w['floating']:
                     self.restore_float(w, addresses[w['id']], data['workarea'], workarea)
             self.settle()
-            self.verify(data, addresses, ws, workarea)
+            self.verify(data, addresses, ws, workarea, identities)
         finally:
             # Never leave a selected window stranded on an invisible staging workspace.
             for c in self.h.clients():
-                if c['address'] in addresses.values() and c['workspace'].get('name') == stage:
+                if c['workspace'].get('name') == stage and identities.get(c['address']) == fingerprint(c):
                     self.h.move(c['address'], ws)
             self.h.dispatch('hl.dsp.layout("preselect cancel")')
         print(f'Restored {len(addresses)} distinct instances on workspace {ws}; geometry verified.')
@@ -1439,23 +1474,38 @@ class Loader:
                  '; other instances and Dwindle replay completed. Preset file unchanged.')
             notify_fallback(len(self.fallbacks))
 
-    def current(self, address):
-        c = next((c for c in self.h.clients() if c['address'] == address), None)
-        if c is None:
-            raise PresetError('selected window closed during restore')
-        return c
-
-    def assert_present(self, addresses, ws, stage=None):
-        if stage is None:
-            extras = [c for c in self.h.clients() if c['workspace'].get('id') == ws
-                      and c['address'] not in addresses.values()]
-            if extras:
-                raise PresetError('unassigned window appeared during restore; stopping layout changes')
+    def assert_present(self, addresses, ws, stage=None, identities=None):
+        clients = {c['address']: c for c in self.h.clients()}
+        if any(c['workspace'].get('id') == ws and c['address'] not in addresses.values()
+               for c in clients.values()):
+            raise PresetError('unassigned window appeared during restore; stopping layout changes')
         for address in addresses.values():
-            c = self.current(address)
+            c = clients.get(address)
+            if not c or not c.get('mapped', True):
+                raise PresetError('selected window closed or unmapped during restore')
+            if identities is not None and identities[address] != fingerprint(c):
+                raise PresetError('selected window identity changed during restore')
             space = c['workspace']
             if space.get('id') != ws and not (stage and space.get('name') == stage):
                 raise PresetError('selected window moved during restore; refusing to take it back')
+        return clients
+
+    def focus_split_anchor(self, address, ws):
+        self.h.focus(address)
+        active = self.h.query('activewindow')
+        if active.get('address') != address or active.get('workspace', {}).get('id') != ws:
+            raise PresetError('Dwindle split anchor lost focus')
+
+    @staticmethod
+    def verify_split(step, first, second, ws):
+        if any(c['floating'] or c['workspace'].get('id') != ws for c in (first, second)):
+            raise PresetError(f'{step["new"]}: Dwindle insertion did not produce two tiled windows')
+        axis = 0 if step['dir'] == 'r' else 1
+        cross = 1 - axis
+        first_end = first['at'][axis] + first['size'][axis]
+        cross_edge = min(c['at'][cross] + c['size'][cross] for c in (first, second))
+        if first_end > second['at'][axis] or cross_edge <= max(c['at'][cross] for c in (first, second)):
+            raise PresetError(f'{step["new"]}: Dwindle split direction or position differs from the saved tree')
 
     def restore_float(self, w, address, old, area):
         x, y, width, height = w['rect']
@@ -1468,9 +1518,8 @@ class Loader:
         self.h.dispatch(f'hl.dsp.window.resize({{ x = {round(width)}, y = {round(height)}, {selector} }})')
         self.h.dispatch(f'hl.dsp.window.move({{ x = {round(x)}, y = {round(y)}, {selector} }})')
 
-    def verify(self, data, addresses, ws, area):
-        self.assert_present(addresses, ws)
-        actual = {c['address']: c for c in self.h.clients()}
+    def verify(self, data, addresses, ws, area, identities=None):
+        actual = self.assert_present(addresses, ws, identities=identities)
         old = data['workarea']
         worst = 0
         for w in data['windows']:

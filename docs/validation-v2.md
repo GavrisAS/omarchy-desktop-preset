@@ -93,3 +93,33 @@ evidence. Multi-tab active URI is not inferred. Rectangles can describe more
 than one geometrically equivalent hidden tree; the inferred tree is compatible,
 not Hyprland private-tree introspection. Application constraints may prevent the
 8 px geometry tolerance and remain visible failures.
+
+## Stacked Folio and singleton desktop-entry launches
+
+On Omarchy 4.6.0, Hyprland 0.57.2 and Folio 0.8.4, a synthetic preset put two
+single-pane Folio windows in a vertical split beside a browser. Chrome opened
+the requested window in a test-owned browser process that was already running.
+Before the fix, launch association timed out and Dwindle replay did not start.
+The three windows retained their provisional launch positions.
+
+After the fix, three cold-style loads on an empty test workspace recreated the
+windows in their saved order. Each load matched all rectangles within one
+logical pixel and the stacked ratio stayed at 0.5. The outer split moved from
+0.326953 to 0.327344. Repeat load kept the same window addresses.
+
+All 113 automated tests passed, including regressions for the singleton
+handoff, ambiguous or foreign-workspace candidates, and ignored split
+directions that previously led to a resize attempt.
+
+| Synthetic live case | Maximum rectangle delta | Maximum ratio drift |
+| --- | ---: | ---: |
+| Stacked 50/50, equal basenames, and identical URIs | 0 px | 0 |
+| Stacked approximately 35/65 | 1 px | 0.000953 |
+| Single/dual in both orders, dual/dual, and one missing right folder | 0 px | 0 |
+| Unequal columns | 1 px | 0.000391 |
+| Stacked Folio beside Ghostty, with unequal splits on both axes | 1 px | 0.000953 |
+| Login wrapper, four ordered presets with stdin closed | 1 px | 0.000391 |
+
+The Folio adapter observed window modes and folder paths. The login wrapper
+also skipped the occupied test workspaces on repeat, and new Folio and Ghostty
+windows opened on a different active workspace after restore.
